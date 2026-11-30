@@ -139,7 +139,11 @@ los principios activos restringen los recursos de la vía 4; las referencias
 de otras vías seleccionadas siguen apareciendo. Los recursos filtrados y sus
 notas se incluyen como contexto al pedir el análisis. El diálogo prepara
 el contexto SQLite en el hilo de la ventana y hace la consulta a OpenRouter
-en segundo plano. No abre, descarga ni verifica los enlaces. Para
+en segundo plano. Para ver un video o referencia relacionada, elige su título
+y dirección en el selector situado debajo de los enlaces y pulsa **Abrir enlace
+o video**. Se abrirá en el navegador predeterminado; la reproducción depende
+del sitio y puede requerir que pulses reproducir. El programa no verifica los
+enlaces ni los abre automáticamente. Para
 integrarlo en una ventana Tkinter existente, pasa la raíz mediante `parent`;
 la función devuelve el análisis o `None` si se cierra antes de generarlo.
 

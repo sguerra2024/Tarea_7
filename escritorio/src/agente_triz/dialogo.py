@@ -3,6 +3,8 @@
 from queue import Empty, Queue
 from sqlite3 import Error as SQLiteError
 from threading import Thread
+from urllib.parse import urlparse
+import webbrowser
 
 from .inspiracion import (
     agregar_referencia_inspiracion,
@@ -226,7 +228,10 @@ def mostrar_dialogo_solucion(agente, parent=None, ruta_banco=None):
     ).grid(row=fila_enlaces, column=0, sticky="w", pady=(4, 2))
     aviso_enlaces = ttk.Label(
         contenedor,
-        text="Los enlaces se muestran como referencias; no se abren ni verifican automáticamente.",
+        text=(
+            "Elige un enlace relacionado para abrirlo en el navegador. "
+            "Los enlaces no se verifican ni se abren automáticamente."
+        ),
         wraplength=ancho - 44,
     )
     aviso_enlaces.grid(row=fila_enlaces + 1, column=0, sticky="w", pady=(0, 3))
@@ -240,7 +245,46 @@ def mostrar_dialogo_solucion(agente, parent=None, ruta_banco=None):
     )
     enlaces.grid(row=fila_enlaces + 2, column=0, sticky="nsew", pady=(0, 4))
 
-    fila_resultado = fila_enlaces + 3
+    fila_video = ttk.Frame(contenedor)
+    fila_video.grid(row=fila_enlaces + 3, column=0, sticky="ew", pady=(0, 4))
+    fila_video.columnconfigure(0, weight=1)
+    selector_recurso = ttk.Combobox(fila_video, state="disabled", width=1)
+    selector_recurso.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+    def abrir_recurso():
+        indice = selector_recurso.current()
+        if not 0 <= indice < len(recursos_filtrados):
+            messagebox.showwarning(
+                "Enlace relacionado", "Selecciona un enlace para abrirlo.", parent=dialogo
+            )
+            return
+        url = recursos_filtrados[indice]["url"]
+        destino = urlparse(url)
+        if destino.scheme not in {"http", "https"} or not destino.netloc:
+            messagebox.showerror(
+                "Enlace inválido", "El enlace debe usar http o https.", parent=dialogo
+            )
+            return
+        try:
+            abierto = webbrowser.open_new_tab(url)
+        except (OSError, webbrowser.Error) as exc:
+            messagebox.showerror(
+                "No se pudo abrir el enlace", str(exc), parent=dialogo
+            )
+            return
+        if not abierto:
+            messagebox.showerror(
+                "No se pudo abrir el enlace",
+                "No se pudo iniciar el navegador. Comprueba tu navegador predeterminado.",
+                parent=dialogo,
+            )
+
+    boton_recurso = ttk.Button(
+        fila_video, text="Abrir enlace o video", command=abrir_recurso, state="disabled"
+    )
+    boton_recurso.grid(row=0, column=1)
+
+    fila_resultado = fila_enlaces + 4
     ttk.Label(
         contenedor,
         text="Análisis e ideas para explorar",
@@ -310,6 +354,15 @@ def mostrar_dialogo_solucion(agente, parent=None, ruta_banco=None):
         enlaces.delete("1.0", "end")
         enlaces.insert("1.0", texto)
         enlaces.configure(state="disabled")
+        selector_recurso.configure(
+            values=[
+                f"{recurso['titulo']} — {recurso['url']}"
+                for recurso in recursos_filtrados
+            ],
+            state="readonly" if recursos_filtrados else "disabled",
+        )
+        selector_recurso.set("")
+        boton_recurso.configure(state="normal" if recursos_filtrados else "disabled")
 
     def consultar():
         try:
