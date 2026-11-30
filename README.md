@@ -1,5 +1,4 @@
-Esta es una aplicacion WEB, que explora la estadistica de vehiculos en EU
-Se presenta un Histograma y grafico de dispersion con la frecuencias de odometros, se observa una posible normalidad en los datos
+Aplicación web de Agente TRIZ y Lean Production, con una edición de escritorio.
 
 ## Agente TRIZ de escritorio (versión de AGROMEJORA_DATA)
 
@@ -38,42 +37,45 @@ python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-El boton "Configurar asistencia con IA" abre un dialogo para elegir entre
-exploracion TRIZ y conversacion libre con el agente. En el modo TRIZ permite
-elegir el tipo de problema, describirlo y seleccionar una o varias de las
-cuatro vias. Al guardar, la seleccion aparece en la pagina principal
-y se conserva durante la sesion; se puede volver a abrir para editarla.
-Los tipos usan ejemplos cotidianos: hogar y tareas diarias, tiempo y
-organizacion, transporte, accesibilidad e inclusion (por ejemplo, el acceso
-de personas con discapacidad a un autobus), trabajo y estudio, gastos y
-ahorro u otro problema.
-La primera via incluye el punto 1.1 "Que accion quiero mejorar?", con un campo
-para guardar la accion y un enlace a
-[Production Inspiration](http://www.productioninspiration.com/).
-El enlace abre otra pestana. Al regresar a la aplicacion, el boton
-"Volver al dialogo inicial" reabre el formulario con la seleccion guardada.
-Este boton pertenece a la aplicacion, no al sitio externo.
-El boton "Generar análisis TRIZ" envía a OpenRouter el tipo y la descripción
-del problema, la acción a mejorar (si se indicó) y las vías seleccionadas.
-Al elegir contradicciones, se puede seleccionar uno de los 39 parámetros que
-se desea mejorar y el que resulta perjudicado. La matriz clásica muestra los
-principios inventivos recomendados y sus descripciones, y los incorpora al
-prompt del agente. Si la matriz no recomienda principios para un par, lo indica
-sin afirmar que la contradicción no tenga solución.
-En el formulario, marca **Incluir recomendaciones de Lean Production** para
-complementar las vías TRIZ con hipótesis de mejora y un piloto reversible
-que se pueda medir antes y después.
-La respuesta se muestra en la página y se conserva durante la sesión.
-Debajo del análisis, elige PDF, Word o Excel en **Formato de exportación**
-y pulsa **Descargar análisis** para guardar el archivo desde el navegador.
-La descarga no vuelve a consultar a OpenRouter. Para
-usarlo, configura `OPENROUTER_API_KEY`; `OPENROUTER_MODEL` es opcional. La
-dependencia `openai` se instala junto con `requirements.txt`.
-El formulario también permite elegir "Diálogo libre con agente IA (sin TRIZ)".
-En ese modo no se seleccionan vías ni se usa la base de conocimiento TRIZ:
-se abre un chat que conserva el historial durante la sesión.
-La interfaz web no requiere Tkinter; este solo se carga al usar el dialogo
-de escritorio del paquete.
+La página inicial adapta el flujo del acceso directo de escritorio:
+
+1. Describe el problema y sus restricciones; puedes pedir recomendaciones Lean.
+2. Selecciona las vías de solución. La matriz de contradicciones se conserva
+   como consulta opcional; sus sugerencias no activan principios automáticamente.
+3. Selecciona uno o varios de los 40 principios inventivos.
+4. Consulta los enlaces asociados exclusivamente a esos principios. Las vías
+   no filtran los enlaces. Sin principios seleccionados no se muestran enlaces.
+   **Abrir enlace o video** abre el sitio en otra pestaña por elección del usuario;
+   no hay reproducción automática ni verificación del contenido del video.
+5. Pulsa **Explorar soluciones** y descarga el análisis en PDF, Word o Excel.
+
+La descripción, las vías, los principios y las referencias filtradas se envían
+a OpenRouter solo al explorar. Un error conserva el último análisis válido.
+El diálogo libre sigue disponible en una sección desplegable, sin contexto TRIZ.
+La web no usa Tkinter. El diálogo modal antiguo de configuración se ha eliminado.
+
+El banco de enlaces de Windows no se sincroniza automáticamente con Render.
+En **Importar o descargar banco de enlaces** puedes importar el JSON del escritorio
+(`%APPDATA%\AgenteTRIZ\banco_inspiracion.json`) y descargar tus cambios.
+Los enlaces importados o añadidos se guardan **solo durante la sesión**:
+descarga el banco antes de cerrar. Cada sesión tiene su propia copia.
+Opcionalmente, configura `TRIZ_BANCO_PATH` con una ruta de servidor a un banco
+JSON inicial. Si falta esa variable, se usa el banco incluido en el paquete.
+Si el archivo configurado falla, la web muestra el error en lugar de ignorarlo.
+
+## Render
+
+Conecta `sguerra2024/Tarea_7`, rama `main`, y usa:
+
+```text
+Build Command: pip install -r requirements.txt
+Start Command: streamlit run app.py --server.address 0.0.0.0 --server.port $PORT --server.headless true
+```
+
+Configura `OPENROUTER_API_KEY` en el entorno de Render; `OPENROUTER_MODEL`
+es opcional. La cabecera muestra los primeros siete caracteres de
+`RENDER_GIT_COMMIT` para identificar la revisión activa. El lanzador
+`iniciar_agente_triz_escritorio.py` no sirve una interfaz web.
 
 La aplicacion carga el archivo `.env` local de la raiz del repositorio, si
 existe, sin reemplazar variables de entorno ya configuradas. Para consultas
