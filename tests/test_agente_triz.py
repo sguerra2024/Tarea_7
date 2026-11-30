@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import sys
 from threading import get_ident
 from time import monotonic
@@ -137,9 +138,11 @@ def test_dialogo_consulta_en_segundo_plano_con_contexto_sqlite(monkeypatch, tmp_
         visor = next(w for w in children if isinstance(w, tk.Canvas))
         dialogo.geometry("520x440+20+40")
         dialogo.update_idletasks()
-        posiciones = [
-            (b.winfo_rooty(), b.winfo_height()) for b in botones.values()
+        botones_pie = [
+            botones[nombre]
+            for nombre in ("Explorar soluciones", "Agregar enlace", "Exportar análisis", "Cerrar")
         ]
+        posiciones = [(b.winfo_rooty(), b.winfo_height()) for b in botones_pie]
         cabe_en_ventana = all(
             dialogo.winfo_rooty() <= y
             and y + alto <= dialogo.winfo_rooty() + dialogo.winfo_height()
@@ -148,7 +151,7 @@ def test_dialogo_consulta_en_segundo_plano_con_contexto_sqlite(monkeypatch, tmp_
         visor.yview_moveto(1)
         dialogo.update_idletasks()
         pie_fijo = posiciones == [
-            (b.winfo_rooty(), b.winfo_height()) for b in botones.values()
+            (b.winfo_rooty(), b.winfo_height()) for b in botones_pie
         ]
         geometria.extend([cabe_en_ventana, visor.yview()[0] > 0, pie_fijo])
         estados_exportacion.append(str(exportar.cget("state")))
@@ -287,6 +290,82 @@ def test_banco_filtra_recursos_por_vias(tmp_path):
     )
 
     assert [entrada["id"] for entrada in filtrados] == ["video-1", "principio-1"]
+
+
+def test_dialogo_abre_solo_el_recurso_seleccionado_y_actualiza_filtros(monkeypatch, tmp_path):
+    tk = pytest.importorskip("tkinter")
+    from tkinter import messagebox, ttk
+    import agente_triz.dialogo as dialogo_module
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Pantalla Tkinter no disponible: {exc}")
+
+    ruta_banco = tmp_path / "banco.json"
+    ruta_banco.write_text(
+        json.dumps({"entradas": [
+            {"titulo": "Video", "tipo": "video", "url": "https://example.com/video",
+             "herramientas_triz": ["problema_generico"]},
+            {"titulo": "Video", "tipo": "video", "url": "https://example.com/otro",
+             "herramientas_triz": ["contradicciones"]},
+        ]}),
+        encoding="utf-8",
+    )
+    abrir = MagicMock(return_value=True)
+    errores = []
+    advertencias = []
+    monkeypatch.setattr(dialogo_module.webbrowser, "open_new_tab", abrir)
+    monkeypatch.setattr(messagebox, "showerror", lambda *args, **kwargs: errores.append(args))
+    monkeypatch.setattr(messagebox, "showwarning", lambda *args, **kwargs: advertencias.append(args))
+
+    def widgets(parent):
+        for child in parent.winfo_children():
+            yield child
+            yield from widgets(child)
+
+    fallos = []
+
+    def comprobar():
+        try:
+            ventana = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+            children = list(widgets(ventana))
+            selector = next(w for w in children if isinstance(w, ttk.Combobox))
+            boton = next(w for w in children if isinstance(w, ttk.Button)
+                         and w.cget("text") == "Abrir enlace o video")
+            checks = [w for w in children if isinstance(w, ttk.Checkbutton)]
+            assert len(selector.cget("values")) == 2
+            assert not abrir.called
+            boton.invoke()
+            assert advertencias and not abrir.called
+            selector.current(1)
+            boton.invoke()
+            abrir.assert_called_once_with("https://example.com/otro")
+            abrir.return_value = False
+            selector.current(0)
+            boton.invoke()
+            assert errores and "navegador" in errores[-1][1].lower()
+            checks[0].invoke()
+            assert selector.cget("values") == ("Video — https://example.com/otro",)
+            assert selector.current() == -1
+            checks[2].invoke()
+            assert str(selector.cget("state")) == "disabled"
+            assert str(boton.cget("state")) == "disabled"
+            assert abrir.call_count == 2
+        except Exception as exc:
+            fallos.append(exc)
+        finally:
+            ventana.destroy()
+
+    inicio = root.after_idle(comprobar)
+    try:
+        assert mostrar_dialogo_solucion(
+            MagicMock(), parent=root, ruta_banco=ruta_banco
+        ) is None
+        assert not fallos, fallos
+    finally:
+        root.after_cancel(inicio)
+        root.destroy()
 
 
 def test_agregar_referencia_persiste_principios_seleccionados(tmp_path):
