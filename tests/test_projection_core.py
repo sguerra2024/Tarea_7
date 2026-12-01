@@ -483,6 +483,7 @@ def test_informe_excel_recalcula_dif_y_conserva_semanas(tmp_path):
     pd.DataFrame({
         "Anio": [2026, 2026, 2026],
         "Semana": [31, 31, 32],
+        "Bloque&Varid": ["001ROSA", "002ROSA", "001ROSA"],
         "Produccion": [7460.0, 2040.0, 1300.0],
         "Estimado_modelo": [9562.0, 1790.0, 1200.0],
         "%dif": [999.0, 999.0, 999.0],

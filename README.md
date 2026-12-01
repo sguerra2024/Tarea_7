@@ -41,6 +41,14 @@ primer usuario, el formulario de Usuario y Clave se muestra antes del sistema.
 El usuario `Admin` dispone, después de iniciar sesión, del panel `Administrar
 usuarios` para crear nuevas credenciales. Las claves deben confirmarse y se
 guardan como hashes PBKDF2; los usuarios comunes no tienen acceso a este panel.
+El administrador `Admin` puede iniciar sesión desde varias terminales sin
+bloquear ni invalidar las demás sesiones; cada terminal requiere autenticación.
+Las cuentas comunes permiten una sola sesión simultánea: un segundo inicio de sesión
+desde otra terminal se rechaza mientras la sesión existente siga activa. La
+sesión se renueva al usar la aplicación y queda disponible para otra terminal
+tras 15 minutos sin actividad, o inmediatamente al cerrar sesión. Si una
+sesión anterior se reemplaza tras expirar, esa terminal deberá volver a
+autenticarse.
 
 Streamlit y FastAPI usan el mismo modelo de produccion definido en
 `projection_core.py`; no existe un modelo alternativo exclusivo para la API.
@@ -279,14 +287,6 @@ corrección arbitraria de la proyección oficial.
 
 **Calculo del error y el buffer**
 
-- El factor por variedad de las semanas 24-52 de 2026 solo se aplica cuando,
-  para ese Bloque&Varid en `Evaluacion/errores_evaluacion_modelo.csv`,
-  la suma de magnitudes de `%dif` negativos supera estrictamente la suma de
-  los positivos. Se usan todos los registros validos de la evaluacion propia,
-  sin compensar con otras variedades. En empate o sin evaluacion propia,
-  el factor aplicado es 1, no se ajusta ninguna semana y el origen se informa
-  como `sin_predominio_area_negativa`. Esta condicion tambien rige en la API
-  y no cambia el ajuste reciente de las ultimas cinco semanas.
 - **Agente TRIZ en `Graf_evaluacion.py`**: debajo de la grafica se mantiene
   un diagnostico calculado localmente sobre las mismas observaciones.
   Selecciona `%Dif` o `error_relativo` en proporcion decimal (`0.15` = 15%).
@@ -329,6 +329,14 @@ corrección arbitraria de la proyección oficial.
   validada: vuelve a proyectar y evaluar el nuevo `%Dif`. La busqueda numerica
   automatica, su validacion cronologica y el almacenamiento compartido entre
   servicios de Render siguen pendientes.
+- El factor por variedad de las semanas 24-52 de 2026 solo se aplica cuando,
+  para ese Bloque&Varid en `Evaluacion/errores_evaluacion_modelo.csv`,
+  la suma de magnitudes de `%dif` negativos supera estrictamente la suma de
+  los positivos. Se usan todos los registros validos de la evaluacion propia,
+  sin compensar con otras variedades. En empate o sin evaluacion propia,
+  el factor aplicado es 1, no se ajusta ninguna semana y el origen se informa
+  como `sin_predominio_area_negativa`. Esta condicion tambien rige en la API
+  y no cambia el ajuste reciente de las ultimas cinco semanas.
 - **Calibracion del peso del patron en el objetivo de entrenamiento**:
   Sin un peso global aprobado, ProyAst (individual y masivo) y la API
   comparan pesos de 0% a 80%, en pasos
@@ -363,6 +371,12 @@ corrección arbitraria de la proyección oficial.
 	semanas presentes en la serie que proyecta para ese Bloque&Varid. Si la
 	evaluacion contiene menos de cinco semanas, usa todas las disponibles para
 	calcular el factor; el factor se limita al rango de 0.75 a 1.30.
+- Al guardar desde `Graf_evaluacion.py`, se combinan las evaluaciones existentes
+	con las nuevas y se conservan hasta cinco periodos por caso. Si se vuelve a
+	guardar un caso y periodo, sus registros nuevos reemplazan los anteriores.
+	La casilla de borrado tiene prioridad sobre guardar: elimina los CSV de la
+	carpeta de evaluacion que contengan `%dif` o `error_relativo` y vacia el
+	historial. Las copias de seguridad no se restauran automaticamente.
 - `projection_core.py` usa este error firmado del Excel procesado para entrenar
 	la magnitud y direccion del amortiguador.
 - Al generar la evaluacion con `plot_series_evaluation.py`, el informe se guarda
@@ -371,12 +385,6 @@ corrección arbitraria de la proyección oficial.
 - La regla del ciclo usa una ventana base de 16 semanas. Cuando existen 16 o
 	mas semanas, toma las ultimas 16 y excluye las 4 mas recientes, por lo que el
 	calculo efectivo es de 12 semanas.
-- Al guardar desde `Graf_evaluacion.py`, se combinan las evaluaciones existentes
-	con las nuevas y se conservan hasta cinco periodos por caso. Si se vuelve a
-	guardar un caso y periodo, sus registros nuevos reemplazan los anteriores.
-	La casilla de borrado tiene prioridad sobre guardar: elimina los CSV de la
-	carpeta de evaluacion que contengan `%dif` o `error_relativo` y vacia el
-	historial. Las copias de seguridad no se restauran automaticamente.
 - Si existen menos de 16 semanas, no se excluyen semanas adicionales: se usan
 	todas las semanas disponibles. En el informe actual hay 4 periodos unicos,
 	por lo que el amortiguador analiza actualmente 4 semanas efectivas, no 12.
@@ -506,12 +514,20 @@ Se requieren las siguientes variables de entorno para habilitar las conexiones:
 - `GITHUB_MODELS_BASE_URL`: URL base opcional para GitHub Models
 - `OPENAI_BASE_URL`: URL base opcional para OpenAI compatible
 - `OPENAI_MODEL` y `GITHUB_MODEL`: modelos alternativos por proveedor
+- `OPENROUTER_API_KEY`: clave para el agente TRIZ del análisis avanzado
+- `OPENROUTER_MODEL`: modelo opcional del agente TRIZ
 
 ### 6.2 Funcionalidad soportada
 
 - Consultas generales a modelos de lenguaje para análisis de contexto.
 - Carga de archivos a Anthropic para procesamiento asistido.
 - Selección automática de modelos alternativos si el principal no está disponible.
+- En `Análisis Avanzado`, solución de problemas inventivos con el agente TRIZ:
+  descripción del problema, acción a mejorar, restricciones y selección de vías.
+  Las consultas se registran en `consultas_ia.db` con proveedor `openrouter`;
+  la aplicación anonimiza el nombre AstroFlores y redacta claves antes de
+  guardarlas. El problema y el contexto enviados a OpenRouter deben excluir
+  información confidencial.
 
 ### 6.3 Dependencias
 

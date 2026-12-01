@@ -41,9 +41,18 @@ from projection_core import (
     should_apply_difference_factor,
 )
 
+ACCESS_SESSION_TIMEOUT_SECONDS = 15 * 60
+
 agents_dir = Path(__file__).with_name("Agente_Analista")
 if agents_dir.exists():
     sys.path.insert(0, str(agents_dir))
+
+triz_package_source = Path(__file__).with_name('agente_triz') / 'src'
+if triz_package_source.is_dir() and str(triz_package_source) not in sys.path:
+    sys.path.insert(0, str(triz_package_source))
+
+from agente_triz import AgenteTRIZ, construir_prompt_solucion
+from agente_triz.vias import VIAS_SOLUCION
 
 try:
     anthropic = importlib.import_module('anthropic')
@@ -133,56 +142,148 @@ def inicializar_tabla_usuarios():
             conexion.execute(
                 'ALTER TABLE usuarios ADD COLUMN ultimo_acceso_utc TEXT'
             )
+        if 'sesion_id' not in columnas:
+            conexion.execute(
+                'ALTER TABLE usuarios ADD COLUMN sesion_id TEXT'
+            )
+        if 'ultima_actividad_sesion_utc' not in columnas:
+            conexion.execute(
+                'ALTER TABLE usuarios ADD COLUMN '
+                'ultima_actividad_sesion_utc TEXT'
+            )
     return ruta
 
 
-def registrar_inicio_sesion(usuario):
-    usuario_limpio = str(usuario or '').strip()
-    if not usuario_limpio:
-        return
-    ahora = datetime.now(timezone.utc).isoformat()
-    ruta = inicializar_tabla_usuarios()
-    with sqlite3.connect(ruta, timeout=5) as conexion:
-        conexion.execute(
-            '''
-            UPDATE usuarios
-            SET sesion_inicio_utc = ?, ultimo_acceso_utc = ?
-            WHERE usuario = ?
-            ''',
-            (ahora, ahora, usuario_limpio),
-        )
+def _parsear_fecha_utc(valor):
+    if not valor:
+        return None
+    try:
+        fecha = datetime.fromisoformat(valor)
+    except ValueError:
+        return None
+    if fecha.tzinfo is None:
+        fecha = fecha.replace(tzinfo=timezone.utc)
+    return fecha.astimezone(timezone.utc)
 
 
-def registrar_cierre_sesion(usuario):
+def _acumular_tiempo_sesion(conexion, usuario, sesion_inicio, acumulado, ahora):
+    inicio = _parsear_fecha_utc(sesion_inicio)
+    if inicio is not None:
+        acumulado += max((ahora - inicio).total_seconds(), 0)
+    conexion.execute(
+        'UPDATE usuarios SET tiempo_actividad_segundos = ? WHERE usuario = ?',
+        (acumulado, usuario),
+    )
+
+
+def registrar_inicio_sesion(usuario, sesion_id):
     usuario_limpio = str(usuario or '').strip()
-    if not usuario_limpio:
-        return
+    if not usuario_limpio or not sesion_id:
+        return False
+    ahora = datetime.now(timezone.utc)
+    ahora_iso = ahora.isoformat()
     ruta = inicializar_tabla_usuarios()
     with sqlite3.connect(ruta, timeout=5) as conexion:
+        conexion.execute('BEGIN IMMEDIATE')
         fila = conexion.execute(
-            'SELECT sesion_inicio_utc, tiempo_actividad_segundos '
-            'FROM usuarios WHERE usuario = ?',
+            '''
+            SELECT activo, sesion_id, ultima_actividad_sesion_utc,
+                   sesion_inicio_utc, tiempo_actividad_segundos
+            FROM usuarios WHERE usuario = ? COLLATE NOCASE
+            ''',
             (usuario_limpio,),
         ).fetchone()
         if not fila or not fila[0]:
+            return False
+
+        sesion_actual, ultima_actividad = fila[1], _parsear_fecha_utc(fila[2])
+        if sesion_actual and sesion_actual != sesion_id:
+            if (
+                not usuario_puede_gestionar_acceso(usuario_limpio)
+                and ultima_actividad is not None
+                and (ahora - ultima_actividad).total_seconds()
+                < ACCESS_SESSION_TIMEOUT_SECONDS
+            ):
+                return False
+            _acumular_tiempo_sesion(
+                conexion, usuario_limpio, fila[3], float(fila[4] or 0), ahora
+            )
+
+        if sesion_actual != sesion_id:
+            conexion.execute(
+                '''
+                UPDATE usuarios
+                SET sesion_id = ?, ultima_actividad_sesion_utc = ?,
+                    sesion_inicio_utc = ?, ultimo_acceso_utc = ?
+                WHERE usuario = ? COLLATE NOCASE AND activo = 1
+                ''',
+                (sesion_id, ahora_iso, ahora_iso, ahora_iso, usuario_limpio),
+            )
+        else:
+            conexion.execute(
+                '''
+                UPDATE usuarios
+                SET ultima_actividad_sesion_utc = ?
+                WHERE usuario = ? COLLATE NOCASE AND activo = 1
+                  AND sesion_id = ?
+                ''',
+                (ahora_iso, usuario_limpio, sesion_id),
+            )
+        return True
+
+
+def renovar_sesion(usuario, sesion_id):
+    usuario_limpio = str(usuario or '').strip()
+    if not usuario_limpio or not sesion_id:
+        return False
+    ruta = inicializar_tabla_usuarios()
+    with sqlite3.connect(ruta, timeout=5) as conexion:
+        cursor = conexion.execute(
+            '''
+            UPDATE usuarios SET ultima_actividad_sesion_utc = ?
+            WHERE usuario = ? COLLATE NOCASE AND activo = 1
+              AND (sesion_id = ? OR ? = 1)
+            ''',
+            (
+                datetime.now(timezone.utc).isoformat(),
+                usuario_limpio,
+                sesion_id,
+                int(usuario_puede_gestionar_acceso(usuario_limpio)),
+            ),
+        )
+    return cursor.rowcount == 1
+
+
+def registrar_cierre_sesion(usuario, sesion_id):
+    usuario_limpio = str(usuario or '').strip()
+    if not usuario_limpio or not sesion_id:
+        return
+    ruta = inicializar_tabla_usuarios()
+    with sqlite3.connect(ruta, timeout=5) as conexion:
+        conexion.execute('BEGIN IMMEDIATE')
+        fila = conexion.execute(
+            '''
+            SELECT sesion_inicio_utc, tiempo_actividad_segundos
+            FROM usuarios
+            WHERE usuario = ? COLLATE NOCASE AND sesion_id = ?
+            ''',
+            (usuario_limpio, sesion_id),
+        ).fetchone()
+        if not fila:
             return
-        try:
-            inicio = datetime.fromisoformat(fila[0])
-        except ValueError:
-            inicio = None
         acumulado = float(fila[1] or 0)
+        ahora = datetime.now(timezone.utc)
+        inicio = _parsear_fecha_utc(fila[0])
         if inicio is not None:
-            transcurrido = (
-                datetime.now(timezone.utc) - inicio
-            ).total_seconds()
-            acumulado += max(transcurrido, 0)
+            acumulado += max((ahora - inicio).total_seconds(), 0)
         conexion.execute(
             '''
-            UPDATE usuarios
-            SET tiempo_actividad_segundos = ?, sesion_inicio_utc = NULL
-            WHERE usuario = ?
+            UPDATE usuarios SET tiempo_actividad_segundos = ?,
+                sesion_inicio_utc = NULL, sesion_id = NULL,
+                ultima_actividad_sesion_utc = NULL
+            WHERE usuario = ? COLLATE NOCASE AND sesion_id = ?
             ''',
-            (acumulado, usuario_limpio),
+            (acumulado, usuario_limpio, sesion_id),
         )
 
 
@@ -199,30 +300,37 @@ def listar_usuarios():
         filas = conexion.execute(
             '''
             SELECT usuario, activo, creado_en_utc, ultimo_acceso_utc,
-                   tiempo_actividad_segundos, sesion_inicio_utc
+                   tiempo_actividad_segundos, sesion_inicio_utc, sesion_id,
+                   ultima_actividad_sesion_utc
             FROM usuarios
             ORDER BY usuario COLLATE NOCASE
             '''
         ).fetchall()
 
     usuarios = []
-    for usuario, activo, creado_en_utc, ultimo_acceso_utc, segundos, sesion_inicio in filas:
+    ahora = datetime.now(timezone.utc)
+    for (
+        usuario, activo, creado_en_utc, ultimo_acceso_utc, segundos,
+        sesion_inicio, sesion_id, ultima_actividad,
+    ) in filas:
         tiempo_total = float(segundos or 0)
-        if sesion_inicio:
-            try:
-                inicio = datetime.fromisoformat(sesion_inicio)
-                tiempo_total += max(
-                    (datetime.now(timezone.utc) - inicio).total_seconds(), 0
-                )
-            except ValueError:
-                pass
+        inicio = _parsear_fecha_utc(sesion_inicio)
+        if inicio is not None:
+            tiempo_total += max((ahora - inicio).total_seconds(), 0)
+        actividad = _parsear_fecha_utc(ultima_actividad)
+        sesion_activa = bool(
+            sesion_id
+            and actividad is not None
+            and (ahora - actividad).total_seconds()
+            < ACCESS_SESSION_TIMEOUT_SECONDS
+        )
         usuarios.append({
             'usuario': usuario,
             'activo': bool(activo),
             'creado_en_utc': creado_en_utc,
             'ultimo_acceso_utc': ultimo_acceso_utc or '',
             'tiempo_actividad': formatear_tiempo_actividad(tiempo_total),
-            'sesion_activa': bool(sesion_inicio),
+            'sesion_activa': sesion_activa,
         })
     return usuarios
 
@@ -253,12 +361,40 @@ def acreditar_usuario(usuario, acreditado=True):
 
     ruta = inicializar_tabla_usuarios()
     with sqlite3.connect(ruta, timeout=5) as conexion:
-        cursor = conexion.execute(
-            'UPDATE usuarios SET activo = ? WHERE usuario = ? COLLATE NOCASE',
-            (1 if acreditado else 0, usuario_limpio),
+        conexion.execute('BEGIN IMMEDIATE')
+        fila = conexion.execute(
+            '''
+            SELECT sesion_inicio_utc, tiempo_actividad_segundos, sesion_id,
+                   ultima_actividad_sesion_utc
+            FROM usuarios WHERE usuario = ? COLLATE NOCASE
+            ''',
+            (usuario_limpio,),
+        ).fetchone()
+        if not fila:
+            raise ValueError('El usuario no existe.')
+        if not acreditado and fila[2]:
+            _acumular_tiempo_sesion(
+                conexion,
+                usuario_limpio,
+                fila[0],
+                float(fila[1] or 0),
+                datetime.now(timezone.utc),
+            )
+        conexion.execute(
+            '''
+            UPDATE usuarios SET activo = ?, sesion_id = ?,
+                ultima_actividad_sesion_utc = ?,
+                sesion_inicio_utc = ?
+            WHERE usuario = ? COLLATE NOCASE
+            ''',
+            (
+                1 if acreditado else 0,
+                None if not acreditado else fila[2],
+                None if not acreditado else fila[3],
+                None if not acreditado else fila[0],
+                usuario_limpio,
+            ),
         )
-    if cursor.rowcount == 0:
-        raise ValueError('El usuario no existe.')
 
 
 def crear_usuario(usuario, clave):
@@ -346,10 +482,17 @@ def exigir_acceso_al_sistema():
             ingresar = st.form_submit_button('Ingresar')
     if ingresar:
         if autenticar_usuario(usuario, clave):
-            st.session_state['usuario_autenticado'] = usuario.strip()
-            registrar_inicio_sesion(usuario.strip())
-            st.rerun()
-        st.error('Usuario o clave incorrectos.')
+            sesion_id = secrets.token_urlsafe(32)
+            if registrar_inicio_sesion(usuario.strip(), sesion_id):
+                st.session_state['usuario_autenticado'] = usuario.strip()
+                st.session_state['sesion_id'] = sesion_id
+                st.rerun()
+            st.error(
+                'Este usuario ya tiene una sesión activa en otra terminal. '
+                'Cierra esa sesión o espera 15 minutos sin actividad.'
+            )
+        else:
+            st.error('Usuario o clave incorrectos.')
 
     if not obtener_valor_env('ACCESS_INITIAL_PASSWORD', 'ADMIN_PASSWORD'):
         st.warning(
@@ -362,8 +505,17 @@ def exigir_acceso_al_sistema():
 def aplicar_control_acceso():
     """Bloquea el resto de la UI si no hay sesión autenticada y fuerza login antes del render principal."""
     preparar_usuario_inicial()
-    if st.session_state.get('usuario_autenticado'):
-        return True
+    usuario = st.session_state.get('usuario_autenticado')
+    if usuario:
+        sesion_id = st.session_state.get('sesion_id')
+        if sesion_id and renovar_sesion(usuario, sesion_id):
+            return True
+        st.session_state.pop('usuario_autenticado', None)
+        st.session_state.pop('sesion_id', None)
+        st.warning(
+            'La sesión se cerró porque fue reemplazada desde otra terminal '
+            'o la cuenta fue suspendida.'
+        )
 
     exigir_acceso_al_sistema()
     return False
@@ -378,6 +530,7 @@ def usuario_puede_gestionar_acceso(usuario=None):
 
 def render_cerrar_sesion():
     usuario_actual = st.session_state.get('usuario_autenticado', '')
+    sesion_id = st.session_state.get('sesion_id')
     if not usuario_actual:
         return
     st.markdown(
@@ -407,8 +560,9 @@ def render_cerrar_sesion():
         unsafe_allow_html=True,
     )
     if st.button('Cerrar sesión', key='boton_cerrar_sesion'):
-        registrar_cierre_sesion(usuario_actual)
+        registrar_cierre_sesion(usuario_actual, sesion_id)
         st.session_state['usuario_autenticado'] = None
+        st.session_state.pop('sesion_id', None)
         st.rerun()
 
 
@@ -569,6 +723,7 @@ def redactar_secretos(texto):
         "GITHUB_MODELS_TOKEN",
         "GITHUB_TOKEN",
         "SERPAPI_API_KEY",
+        "OPENROUTER_API_KEY",
     ]:
         secreto = obtener_valor_env(clave)
         if secreto:
@@ -973,6 +1128,54 @@ def consultar_llm(prompt_usuario):
         respuesta=respuesta,
     )
     return respuesta
+
+
+def consultar_agente_triz(prompt_usuario):
+    """Consulta el agente TRIZ y registra el prompt y resultado en SQLite."""
+    prompt_original = reemplazar_astroflores_por_finca(str(prompt_usuario))
+    agente = None
+    registro_id = None
+    inicio = time.perf_counter()
+    try:
+        agente = AgenteTRIZ()
+        contexto_teoria = (
+            agente.conocimiento.formatear_contexto(prompt_original)
+            if agente.conocimiento is not None
+            else ''
+        )
+        prompt_enviado = (
+            f'{contexto_teoria}\n\nPregunta: {prompt_original}'
+            if contexto_teoria
+            else prompt_original
+        )
+        registro_id = iniciar_registro_consulta_ia(
+            prompt_original,
+            prompt_enviado,
+            'openrouter',
+            agente.modelo,
+        )
+        respuesta = agente.consultar(prompt_original)
+        respuesta = reemplazar_astroflores_por_finca(respuesta)
+    except Exception as exc:
+        if registro_id is not None:
+            finalizar_registro_consulta_ia(
+                registro_id,
+                'error',
+                (time.perf_counter() - inicio) * 1000,
+                error=str(exc),
+            )
+        raise
+    else:
+        finalizar_registro_consulta_ia(
+            registro_id,
+            'ok',
+            (time.perf_counter() - inicio) * 1000,
+            respuesta=respuesta,
+        )
+        return respuesta
+    finally:
+        if agente is not None:
+            agente.cerrar()
 
 
 def estado_configuracion_llm():
@@ -2722,6 +2925,99 @@ def render_preguntas_claude(df_base, selected_finca):
         elif st.session_state.get('respuesta_pregunta_claude'):
             st.success('Respuesta generada.')
             st.write(st.session_state['respuesta_pregunta_claude'])
+
+    render_agente_triz()
+
+
+def render_agente_triz():
+    with st.expander('Solución de problemas inventivos TRIZ', expanded=False):
+        st.caption(
+            'Describe el problema, el cambio deseado y sus restricciones. '
+            'Selecciona las vías TRIZ que quieres explorar. Puedes pedir '
+            'recomendaciones Lean Production para mejorar el flujo del proceso.'
+        )
+        st.info(
+            'La consulta se enviará a OpenRouter y quedará registrada en el '
+            'historial de consultas de IA. Evita incluir datos confidenciales.'
+        )
+        with st.form('form_solucion_inventiva_triz'):
+            problema = st.text_area(
+                'Problema a resolver',
+                key='problema_inventivo_triz',
+                placeholder=(
+                    'Qué ocurre, qué quieres mejorar y qué resultado esperas.'
+                ),
+            )
+            accion_mejorar = st.text_input(
+                'Acción o función que quieres mejorar (opcional)',
+                key='accion_inventiva_triz',
+            )
+            contexto_adicional = st.text_area(
+                'Restricciones y contexto adicional (opcional)',
+                key='contexto_inventivo_triz',
+                placeholder=(
+                    'Recursos disponibles, límites operativos, efectos no deseados...'
+                ),
+            )
+            st.markdown('**Vías de solución**')
+            vias_seleccionadas = [
+                clave
+                for clave, descripcion in VIAS_SOLUCION.items()
+                if st.checkbox(descripcion, key=f'via_inventiva_triz_{clave}')
+            ]
+            analizar = st.form_submit_button('Analizar con agente TRIZ')
+
+        if analizar:
+            st.session_state.pop('respuesta_agente_triz', None)
+            st.session_state.pop('error_agente_triz', None)
+            st.session_state.pop('aviso_agente_triz', None)
+            if not problema.strip():
+                st.session_state['error_agente_triz'] = (
+                    'Describe el problema antes de solicitar el análisis.'
+                )
+            elif not vias_seleccionadas:
+                st.session_state['error_agente_triz'] = (
+                    'Selecciona al menos una vía de solución TRIZ.'
+                )
+            else:
+                descripcion_problema = problema.strip()
+                if accion_mejorar.strip():
+                    descripcion_problema += (
+                        '\nAcción o función que se quiere mejorar: '
+                        f'{accion_mejorar.strip()}'
+                    )
+                if contexto_adicional.strip():
+                    descripcion_problema += (
+                        '\nContexto y restricciones: '
+                        f'{contexto_adicional.strip()}'
+                    )
+                try:
+                    prompt = construir_prompt_solucion(
+                        descripcion_problema,
+                        enlaces='',
+                        vias_seleccionadas=vias_seleccionadas,
+                    )
+                    with st.spinner('Analizando el problema con TRIZ...'):
+                        respuesta = consultar_agente_triz(prompt)
+                    if respuesta:
+                        st.session_state['respuesta_agente_triz'] = respuesta
+                    else:
+                        st.session_state['aviso_agente_triz'] = (
+                            'El agente no devolvió una respuesta. Inténtalo de nuevo.'
+                        )
+                except (RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
+                    st.session_state['error_agente_triz'] = str(exc)
+
+        if st.session_state.get('error_agente_triz'):
+            st.error(
+                'No se pudo completar el análisis TRIZ: '
+                f"{st.session_state['error_agente_triz']}"
+            )
+        elif st.session_state.get('aviso_agente_triz'):
+            st.warning(st.session_state['aviso_agente_triz'])
+        elif st.session_state.get('respuesta_agente_triz'):
+            st.markdown('### Resultado del análisis inventivo')
+            st.markdown(st.session_state['respuesta_agente_triz'])
 
 
 file_path = st.file_uploader("Sube tu archivo Excel", type=["xlsx"])

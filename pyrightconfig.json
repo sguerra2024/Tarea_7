@@ -1,0 +1,22 @@
+{
+  "include": [
+    "agente_triz/src",
+    "Agente_Analista",
+    "agents",
+    "tests"
+  ],
+  "exclude": [
+    "**/__pycache__",
+    "**/build",
+    "**/*.egg-info"
+  ],
+  "executionEnvironments": [
+    {
+      "root": ".",
+      "extraPaths": [
+        "agente_triz/src",
+        "Agente_Analista"
+      ]
+    }
+  ]
+}

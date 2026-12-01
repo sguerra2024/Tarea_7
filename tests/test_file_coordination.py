@@ -2,6 +2,7 @@ import io
 import sqlite3
 import sys
 import types
+from contextlib import nullcontext
 from pathlib import Path
 
 import pandas as pd
@@ -109,6 +110,16 @@ def test_control_acceso_crea_usuario_y_autentica(tmp_path, monkeypatch):
     assert ProyAst.autenticar_usuario("analista", "clave-incorrecta") is False
     assert ProyAst.autenticar_usuario(
         "desconocido", "clave-segura-123") is False
+    assert ProyAst.registrar_inicio_sesion("analista", "sesion-1") is True
+    assert ProyAst.registrar_inicio_sesion("analista", "sesion-2") is False
+    assert ProyAst.renovar_sesion("analista", "sesion-1") is True
+    assert ProyAst.renovar_sesion("analista", "sesion-2") is False
+    ProyAst.registrar_cierre_sesion("analista", "sesion-1")
+    assert ProyAst.registrar_inicio_sesion("analista", "sesion-2") is True
+    ProyAst.acreditar_usuario("analista", False)
+    assert ProyAst.renovar_sesion("analista", "sesion-2") is False
+    ProyAst.acreditar_usuario("analista", True)
+    assert ProyAst.registrar_inicio_sesion("analista", "sesion-3") is True
 
     with sqlite3.connect(ruta) as conexion:
         columnas = {
@@ -118,8 +129,61 @@ def test_control_acceso_crea_usuario_y_autentica(tmp_path, monkeypatch):
             'SELECT usuario, clave_hash FROM usuarios'
         ).fetchone()
     assert {'usuario', 'clave_hash', 'activo'}.issubset(columnas)
+    assert {'sesion_id', 'ultima_actividad_sesion_utc'}.issubset(columnas)
     assert registro[0] == 'analista'
     assert registro[1].startswith('pbkdf2_sha256$')
+
+
+@pytest.mark.parametrize("usuario", ["Admin", "admin", " ADMIN "])
+def test_admin_admite_sesiones_simultaneas(tmp_path, monkeypatch, usuario):
+    monkeypatch.setenv("ACCESS_DB_PATH", str(tmp_path / "control_acceso.db"))
+    ProyAst.crear_usuario("Admin", "clave-admin-prueba")
+
+    assert ProyAst.registrar_inicio_sesion(usuario, "terminal-1")
+    assert ProyAst.registrar_inicio_sesion(usuario, "terminal-2")
+    assert ProyAst.renovar_sesion(usuario, "terminal-1")
+    assert ProyAst.renovar_sesion(usuario, "terminal-2")
+
+    ProyAst.registrar_cierre_sesion(usuario, "terminal-1")
+    assert ProyAst.renovar_sesion(usuario, "terminal-2")
+    ProyAst.registrar_cierre_sesion(usuario, "terminal-2")
+    assert ProyAst.renovar_sesion(usuario, "terminal-1")
+
+
+def test_admin_inexistente_o_inactivo_no_puede_abrir_ni_renovar_sesion(
+    tmp_path, monkeypatch
+):
+    ruta = tmp_path / "control_acceso.db"
+    monkeypatch.setenv("ACCESS_DB_PATH", str(ruta))
+    assert not ProyAst.registrar_inicio_sesion("Admin", "terminal-1")
+    assert not ProyAst.renovar_sesion("Admin", "terminal-1")
+    ProyAst.crear_usuario("Admin", "clave-admin-prueba")
+    with sqlite3.connect(ruta) as conexion:
+        conexion.execute("UPDATE usuarios SET activo = 0 WHERE usuario = 'Admin'")
+    assert not ProyAst.registrar_inicio_sesion("Admin", "terminal-1")
+    assert not ProyAst.renovar_sesion("Admin", "terminal-1")
+
+
+def test_sesion_expirada_puede_reclamarse_desde_otra_terminal(
+    tmp_path, monkeypatch
+):
+    ruta = tmp_path / "control_acceso.db"
+    monkeypatch.setenv("ACCESS_DB_PATH", str(ruta))
+    ProyAst.crear_usuario("analista", "clave-segura-123")
+    assert ProyAst.registrar_inicio_sesion("analista", "sesion-anterior")
+
+    fecha_expirada = (
+        pd.Timestamp.now(tz="UTC")
+        - pd.Timedelta(seconds=ProyAst.ACCESS_SESSION_TIMEOUT_SECONDS + 1)
+    ).isoformat()
+    with sqlite3.connect(ruta) as conexion:
+        conexion.execute(
+            'UPDATE usuarios SET ultima_actividad_sesion_utc = ?',
+            (fecha_expirada,),
+        )
+
+    assert ProyAst.registrar_inicio_sesion("analista", "sesion-nueva") is True
+    assert ProyAst.renovar_sesion("analista", "sesion-anterior") is False
 
 
 def test_usuario_inicial_predeterminado_es_admin(tmp_path, monkeypatch):
@@ -735,6 +799,115 @@ def test_consultar_llm_registra_error_en_sqlite(monkeypatch):
     assert estado == "error"
     assert error == "proveedor no disponible"
     assert respuesta == ""
+
+
+def test_consultar_agente_triz_registra_consulta_y_anonimiza_finca(
+    monkeypatch,
+):
+    class AgenteSimulado:
+        modelo = "triz-modelo-prueba"
+        conocimiento = None
+
+        def consultar(self, prompt):
+            self.prompt = prompt
+            return "Alternativa para ASTROFLORES"
+
+        def cerrar(self):
+            self.cerrado = True
+
+    agente = AgenteSimulado()
+    monkeypatch.setattr(ProyAst, "AgenteTRIZ", lambda: agente)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "secreto-openrouter")
+
+    respuesta = ProyAst.consultar_agente_triz(
+        "Problema inventivo en ASTROFLORES: secreto-openrouter"
+    )
+
+    with sqlite3.connect(ProyAst.obtener_ruta_registro_ia()) as conexion:
+        fila = conexion.execute(
+            """
+            SELECT proveedor, modelo, prompt_usuario, prompt_enviado,
+                   respuesta, estado
+            FROM consultas_ia
+            """
+        ).fetchone()
+
+    assert agente.cerrado
+    assert "ASTROFLORES" not in agente.prompt
+    assert respuesta == "Alternativa para Finca"
+    assert fila[0:2] == ("openrouter", "triz-modelo-prueba")
+    assert fila[2] == "Problema inventivo en Finca: [REDACTADO]"
+    assert fila[3] == fila[2]
+    assert fila[4:6] == ("Alternativa para Finca", "ok")
+
+
+def test_consultar_agente_triz_registra_error_y_cierra_agente(monkeypatch):
+    class AgenteSimulado:
+        modelo = "triz-modelo-prueba"
+        conocimiento = None
+
+        def consultar(self, prompt):
+            raise RuntimeError("OpenRouter no disponible")
+
+        def cerrar(self):
+            self.cerrado = True
+
+    agente = AgenteSimulado()
+    monkeypatch.setattr(ProyAst, "AgenteTRIZ", lambda: agente)
+
+    with pytest.raises(RuntimeError, match="OpenRouter no disponible"):
+        ProyAst.consultar_agente_triz("Problema de prueba")
+
+    with sqlite3.connect(ProyAst.obtener_ruta_registro_ia()) as conexion:
+        estado, error, respuesta = conexion.execute(
+            "SELECT estado, error, respuesta FROM consultas_ia"
+        ).fetchone()
+
+    assert agente.cerrado
+    assert estado == "error"
+    assert error == "OpenRouter no disponible"
+    assert respuesta == ""
+
+
+def test_render_agente_triz_prepara_y_muestra_analisis(monkeypatch):
+    capturado = {}
+    estado = {}
+    fake_st = types.SimpleNamespace(
+        session_state=estado,
+        expander=lambda *args, **kwargs: nullcontext(),
+        form=lambda *args, **kwargs: nullcontext(),
+        caption=lambda *args, **kwargs: None,
+        info=lambda *args, **kwargs: None,
+        text_area=lambda label, key, **kwargs: {
+            "problema_inventivo_triz": "Reducir defectos sin afectar rendimiento",
+            "contexto_inventivo_triz": "No detener la línea de producción",
+        }[key],
+        text_input=lambda *args, **kwargs: "Inspeccionar piezas",
+        markdown=lambda *args, **kwargs: None,
+        checkbox=lambda label, key: key in {
+            "via_inventiva_triz_problema_generico",
+            "via_inventiva_triz_contradicciones",
+        },
+        form_submit_button=lambda *args, **kwargs: True,
+        spinner=lambda *args, **kwargs: nullcontext(),
+        error=lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(ProyAst, "st", fake_st)
+
+    def fake_consultar(prompt):
+        capturado["prompt"] = prompt
+        return "Alternativa TRIZ para evaluar."
+
+    monkeypatch.setattr(ProyAst, "consultar_agente_triz", fake_consultar)
+
+    ProyAst.render_agente_triz()
+
+    assert "Reducir defectos sin afectar rendimiento" in capturado["prompt"]
+    assert "Inspeccionar piezas" in capturado["prompt"]
+    assert "No detener la línea de producción" in capturado["prompt"]
+    assert "uno genérico" in capturado["prompt"]
+    assert "contradicción técnica o física" in capturado["prompt"]
+    assert estado["respuesta_agente_triz"] == "Alternativa TRIZ para evaluar."
 
 
 def test_registro_sqlite_redacta_secretos(monkeypatch):
